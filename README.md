@@ -58,4 +58,4 @@ cargo test --release
 
 ## 许可
 
-仓库未附带许可证文件；如需在他人项目中复用代码，请先联系作者。
+[MIT](LICENSE)
