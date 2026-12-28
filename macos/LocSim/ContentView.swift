@@ -167,6 +167,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                     if let s = model.session, simulating {
+                        // 显示地图坐标（与地图上的选点一致）
                         Text(String(format: "模拟位置 %.4f, %.4f", s.lat, s.lon))
                             .font(.caption.monospaced())
                             .foregroundColor(.secondary)
@@ -238,6 +239,15 @@ struct ContentView: View {
                     Text(String(format: "%.6f, %.6f", model.pin.latitude, model.pin.longitude))
                         .font(.system(.body, design: .monospaced))
                         .textSelection(.enabled)
+                    if CoordinateTransform.isOutOfChina(lat: model.pin.latitude, lon: model.pin.longitude) {
+                        Text("中国大陆以外，按 WGS-84 直接下发")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("大陆地图坐标为 GCJ-02，下发时自动换算为设备坐标 WGS-84")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
                 Spacer()
                 Button {
@@ -308,6 +318,9 @@ struct ContentView: View {
                 .font(.headline)
             Text(String(format: "地图选点坐标：%.6f, %.6f", model.pin.latitude, model.pin.longitude))
                 .font(.caption)
+                .foregroundColor(.secondary)
+            Text("保存的是地图坐标（GCJ-02），下发时会自动换算为设备坐标")
+                .font(.caption2)
                 .foregroundColor(.secondary)
             TextField("地点名称", text: $newFavoriteName)
                 .textFieldStyle(.roundedBorder)

@@ -166,11 +166,13 @@ final class AppModel: ObservableObject {
         for line in out.split(separator: "\n") {
             let s = String(line)
             if s.contains("隧道运行中") { tunnel = true }
-            // 状态以 locsim 记录的手机实际模拟位置为准（“定位中: <udid> <lat> <lon>”）
+            // 状态以 locsim 记录的手机实际模拟位置为准（“定位中: <udid> <lat> <lon>”）。
+            // 这里记录的是设备坐标（WGS-84），统一换算成地图坐标（GCJ-02）后供界面显示和地图选点使用
             if s.hasPrefix("定位中: ") {
                 let parts = s.dropFirst(5).split(separator: " ").map(String.init)
                 if parts.count >= 3, let lat = Double(parts[1]), let lon = Double(parts[2]) {
-                    sess = ActiveSession(udid: parts[0], lat: lat, lon: lon)
+                    let m = mapCoordinate(lat: lat, lon: lon)
+                    sess = ActiveSession(udid: parts[0], lat: m.lat, lon: m.lon)
                 }
             }
         }
@@ -183,6 +185,8 @@ final class AppModel: ObservableObject {
         setLocation(lat: pin.latitude, lon: pin.longitude)
     }
 
+    /// 以地图坐标（大陆为 GCJ-02，大陆以外为 WGS-84）下发定位。
+    /// 大陆内需要先换算成设备使用的 WGS-84，否则手机上会偏移约 300~600 米。
     func setLocation(lat: Double, lon: Double) {
         guard let udid = selectedUDID else {
             message = "请先连接并选择一台手机"
@@ -190,8 +194,10 @@ final class AppModel: ObservableObject {
         }
         busy = true
         message = "正在下发定位…"
-        let latS = String(format: "%.6f", lat)
-        let lonS = String(format: "%.6f", lon)
+        // 换算成设备坐标（WGS-84）后再交给 locsim
+        let device = CoordinateTransform.gcj02ToWgs84(lat: lat, lon: lon)
+        let latS = String(format: "%.6f", device.lat)
+        let lonS = String(format: "%.6f", device.lon)
         opQueue.async { [weak self] in
             guard let self = self else { return }
             let r = self.run(["set", latS, lonS, "--udid", udid, "--detach"])
@@ -199,17 +205,28 @@ final class AppModel: ObservableObject {
                 self.busy = false
                 self.gate.invalidate()
                 if r.code == 0 {
-                    self.message = "已定位：\(latS), \(lonS)"
-                    self.session = ActiveSession(udid: udid, lat: Double(latS) ?? lat, lon: Double(lonS) ?? lon)
+                    // 消息里显示的是用户选中的地图坐标；状态里保存设备实际坐标，界面上再换算回地图坐标显示
+                    self.message = String(format: "已定位：%.6f, %.6f", lat, lon)
+                    self.session = ActiveSession(udid: udid, lat: Double(latS) ?? device.lat, lon: Double(lonS) ?? device.lon)
                     self.tunnelUp = true
-                    // 记录本次定位位置，下次打开 App 时选点和地图都从这里开始
-                    self.saveLastLocation(lat: Double(latS) ?? lat, lon: Double(lonS) ?? lon)
+                    // 记录本次定位位置（地图坐标），下次打开 App 时选点和地图都从这里开始
+                    self.saveLastLocation(lat: lat, lon: lon)
                 } else {
                     self.message = "定位失败：" + r.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 self.refresh()
             }
         }
+    }
+
+    /// 设备实际模拟坐标（WGS-84）对应的地图坐标，用于界面显示
+    static func mapCoordinate(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
+        CoordinateTransform.wgs84ToGcj02(lat: lat, lon: lon)
+    }
+
+    /// 地图坐标（GCJ-02）对应的设备坐标（WGS-84）
+    static func deviceCoordinate(lat: Double, lon: Double) -> (lat: Double, lon: Double) {
+        CoordinateTransform.gcj02ToWgs84(lat: lat, lon: lon)
     }
 
     func clearLocation() {
@@ -246,6 +263,7 @@ final class AppModel: ObservableObject {
     private func loadLastLocation() {
         guard let data = try? Data(contentsOf: lastLocationURL),
               let saved = try? JSONDecoder().decode(LastLocation.self, from: data) else { return }
+        // last_location.json 保存的是地图坐标（GCJ-02），可直接用于地图选点
         pin = CLLocationCoordinate2D(latitude: saved.lat, longitude: saved.lon)
     }
 
