@@ -1,0 +1,5 @@
+/target
+.DS_Store
+
+# 构建产物（LocSim.app 由 macos/build.sh 生成）
+macos/LocSim.app

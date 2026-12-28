@@ -1,0 +1,1099 @@
+// locsim：iOS 虚拟定位命令行工具，底层调用 go-ios。
+// 支持 iOS 17+：自动启动 go-ios 的用户态隧道，再通过 LocationSimulation 服务下发坐标。
+
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TUNNEL_WAIT: Duration = Duration::from_secs(20);
+
+// 前台模式下捕获 Ctrl+C，转发给 go-ios 让它执行 stopLocationSimulation
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+extern "C" fn on_sigint(_sig: i32) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return;
+    }
+    let code = match args[0].as_str() {
+        "devices" | "list" => cmd_devices(),
+        "set" => cmd_set(&args[1..]),
+        "clear" | "reset" => cmd_clear(&args[1..]),
+        "status" => cmd_status(),
+        "stop" => cmd_stop(),
+        other => {
+            eprintln!("未知命令: {other}\n");
+            print_help();
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn print_help() {
+    println!(
+        "locsim — 给连接的 iPhone 设置虚拟定位（基于 go-ios）
+
+用法:
+  locsim devices                     列出已连接的设备
+  locsim set <纬度> <经度> [选项]    设置虚拟定位并保持会话（Ctrl+C 结束）
+  locsim clear [选项]                清除虚拟定位，恢复真实位置
+  locsim status                      查看隧道状态
+  locsim stop                        停止隧道进程
+
+选项:
+  --udid <UDID>   指定设备（只连了一台时可省略）
+  --detach        下发后在后台保持会话，命令立即返回
+  -h, --help      显示帮助
+
+示例:
+  locsim set 34.3706 108.8596
+  locsim set 34.3706 108.8596 --udid 00008020-001608260198003A
+  locsim clear
+
+环境变量:
+  GO_IOS_BIN      go-ios 可执行文件路径（默认在 PATH 和 ~/go/bin 中查找）"
+    );
+}
+
+fn go_ios_bin() -> Result<PathBuf, String> {
+    if let Ok(p) = env::var("GO_IOS_BIN") {
+        return Ok(PathBuf::from(p));
+    }
+    if let Ok(path) = env::var("PATH") {
+        for dir in env::split_paths(&path) {
+            let c = dir.join("go-ios");
+            if c.is_file() {
+                return Ok(c);
+            }
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let c = PathBuf::from(home).join("go/bin/go-ios");
+        if c.is_file() {
+            return Ok(c);
+        }
+    }
+    Err("找不到 go-ios，请先安装（go install github.com/danielpaulus/go-ios@latest）或设置 GO_IOS_BIN".into())
+}
+
+fn is_dash_arg(s: &str) -> bool {
+    s.starts_with("--")
+}
+
+/// 解析 --udid 和 --detach，返回 (udid, detach)
+fn parse_opts(args: &[String]) -> Result<(Option<String>, bool), String> {
+    let mut udid = None;
+    let mut detach = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--udid" => {
+                i += 1;
+                udid = Some(args.get(i).ok_or("--udid 需要一个参数")?.clone());
+            }
+            "--detach" => detach = true,
+            other => return Err(format!("未知选项: {other}")),
+        }
+        i += 1;
+    }
+    Ok((udid, detach))
+}
+
+fn run_quiet(bin: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(bin)
+        .args(args)
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("执行 go-ios 失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "go-ios {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn list_udids(bin: &Path) -> Result<Vec<String>, String> {
+    let out = run_quiet(bin, &["list"])?;
+    let mut v: Vec<String> = Vec::new();
+    let rest = out.as_str();
+    while let Some(p) = rest.find("\"deviceList\":[") {
+        let after = &rest[p + 14..];
+        let Some(end) = after.find(']') else { break };
+        for part in after[..end].split(',') {
+            let id = part.trim().trim_matches('"');
+            if !id.is_empty() && !v.contains(&id.to_string()) {
+                v.push(id.to_string());
+            }
+        }
+        break;
+    }
+    if v.is_empty() {
+        return Err("没有找到已连接的设备，请用数据线连接 iPhone 并信任这台电脑".into());
+    }
+    Ok(v)
+}
+
+fn pick_udid(bin: &Path, udid: Option<String>) -> Result<String, String> {
+    let ids = list_udids(bin)?;
+    match udid {
+        Some(u) => {
+            if ids.contains(&u) {
+                Ok(u)
+            } else {
+                Err(format!("设备 {u} 未连接。当前已连接: {}", ids.join(", ")))
+            }
+        }
+        None => {
+            if ids.len() == 1 {
+                Ok(ids.into_iter().next().unwrap())
+            } else {
+                Err(format!(
+                    "连接了多台设备，请用 --udid 指定: {}",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+fn cmd_devices() -> i32 {
+    let bin = match go_ios_bin() {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    let ids = match list_udids(&bin) {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    println!("{:<26} {:<16} {:<16} {}", "UDID", "名称", "型号", "系统版本");
+    for id in ids {
+        let info = run_quiet(&bin, &["info", &format!("--udid={id}")]).unwrap_or_default();
+        println!(
+            "{:<26} {:<16} {:<16} {}",
+            id,
+            json_str(&info, "DeviceName").unwrap_or_else(|| "?".into()),
+            json_str(&info, "ProductType").unwrap_or_else(|| "?".into()),
+            json_str(&info, "ProductVersion").unwrap_or_else(|| "?".into()),
+        );
+    }
+    0
+}
+
+/// 从 go-ios 输出的单行 JSON 中取字符串字段
+fn json_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let p = json.find(&pat)?;
+    let rest = &json[p + pat.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// 返回已建立隧道的设备列表（udid）
+fn active_tunnels(bin: &Path) -> Vec<String> {
+    let out = run_quiet(bin, &["tunnel", "ls"]).unwrap_or_default();
+    let mut v = Vec::new();
+    for part in out.split("\"udid\":\"").skip(1) {
+        if let Some(end) = part.find('"') {
+            v.push(part[..end].to_string());
+        }
+    }
+    v
+}
+
+/// 确保目标设备的隧道已启动，必要时在后台拉起 go-ios tunnel start --userspace
+fn ensure_tunnel(bin: &Path, udid: &str) -> Result<(), String> {
+    ensure_tunnel_in(bin, udid, &data_dir(), TUNNEL_WAIT)
+}
+
+/// 同 ensure_tunnel，但隧道日志写到 dir 下、等待时长可指定（测试用）
+fn ensure_tunnel_in(bin: &Path, udid: &str, dir: &Path, wait: Duration) -> Result<(), String> {
+    if active_tunnels(bin).iter().any(|u| u == udid) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    let log_path = dir.join("tunnel.log");
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("打开日志失败: {e}"))?;
+    let log2 = log.try_clone().map_err(|e| e.to_string())?;
+    Command::new(bin)
+        .args(["tunnel", "start", "--userspace", &format!("--udid={udid}")])
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(log2)
+        .process_group(0) // 脱离当前进程组，终端关闭后仍可继续运行
+        .current_dir(dir) // go-ios 会把 selfIdentity.plist 写到当前目录，固定放在 ~/.locsim
+        .spawn()
+        .map_err(|e| format!("启动 go-ios 隧道失败: {e}"))?;
+
+    let start = Instant::now();
+    while start.elapsed() < wait {
+        thread::sleep(Duration::from_millis(500));
+        if active_tunnels(bin).iter().any(|u| u == udid) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "等待隧道超时（{} 秒）。请确认设备已解锁、已开启开发者模式，日志见 {}",
+        wait.as_secs(),
+        log_path.display()
+    ))
+}
+
+fn cmd_set(args: &[String]) -> i32 {
+    let mut pos = Vec::new();
+    let mut opt_args = Vec::new();
+    let mut i = 0;
+    // 先取出位置参数（纬度、经度），其余交给选项解析
+    while i < args.len() {
+        if is_dash_arg(&args[i]) {
+            opt_args.push(args[i].clone());
+            if args[i] == "--udid" {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    opt_args.push(v.clone());
+                }
+            }
+        } else {
+            pos.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        eprintln!("用法: locsim set <纬度> <经度> [--udid <UDID>] [--detach]");
+        return 2;
+    }
+    let (lat, lon) = match (pos[0].parse::<f64>(), pos[1].parse::<f64>()) {
+        (Ok(a), Ok(b)) if (-90.0..=90.0).contains(&a) && (-180.0..=180.0).contains(&b) => (a, b),
+        _ => {
+            eprintln!("经纬度无效: {} {}", pos[0], pos[1]);
+            return 2;
+        }
+    };
+    let (udid, detach) = match parse_opts(&opt_args) {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    let bin = match go_ios_bin() {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    let udid = match pick_udid(&bin, udid) {
+        Ok(u) => u,
+        Err(e) => return fail(&e),
+    };
+    if let Err(e) = ensure_tunnel(&bin, &udid) {
+        return fail(&e);
+    }
+    let lat_arg = format!("--lat={lat}");
+    let lon_arg = format!("--lon={lon}");
+    let udid_arg = format!("--udid={udid}");
+    let data_dir = data_dir();
+    if let Err(e) = fs::create_dir_all(&data_dir) {
+        return fail(&format!("创建数据目录失败: {e}"));
+    }
+    let mut cmd = Command::new(&bin);
+    cmd.args(["setlocation", &udid_arg, &lat_arg, &lon_arg])
+        .current_dir(&data_dir);
+    println!("正在把设备 {udid} 定位到纬度 {lat}、经度 {lon} …");
+    // 先让该设备上已有的会话正常停止（go-ios 收到 SIGINT 会执行 stopLocationSimulation），避免多个会话叠加
+    interrupt_sessions(&udid);
+
+    if detach {
+        // 后台保持会话：把 setlocation 的输出写到日志，父进程立刻退出。
+        // 用 sh 包一层记录 go-ios 的退出码：go-ios 只有收到 SIGINT 并正常执行完
+        // stopLocationSimulation 才会以 0 退出；如果 SIGINT 在它装好信号处理器之前到达
+        // （启动后约半秒内）或进程被强杀，退出码非 0，手机仍停在虚拟位置。
+        // clear 据此判断是否真的恢复了真实位置，必要时重新建立会话来停止模拟。
+        let log_path = data_dir.join("setlocation.log");
+        let log = match OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(f) => f,
+            Err(e) => return fail(&format!("打开日志失败: {e}")),
+        };
+        let log2 = log.try_clone().unwrap();
+        let exit_path = session_exit_path();
+        let _ = fs::remove_file(&exit_path);
+        let script = detach_script(&bin, &udid, lat, lon, &exit_path);
+        match Command::new("/bin/sh")
+            .args(["-c", &script])
+            .current_dir(&data_dir)
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(log2)
+            .process_group(0)
+            .spawn()
+        {
+            Ok(child) => {
+                write_state(&udid, lat, lon);
+                println!("已转入后台保持定位（PID {}），日志 {}。用 `locsim clear` 恢复真实位置。", child.id(), log_path.display());
+                0
+            }
+            Err(e) => fail(&format!("执行 go-ios 失败: {e}")),
+        }
+    } else {
+        // 前台模式：go-ios 放在独立进程组，Ctrl+C 由本程序捕获后转发 SIGINT，
+        // 这样 go-ios 能执行 stopLocationSimulation 并正常退出。
+        unsafe {
+            signal(2, on_sigint);
+        }
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        match cmd
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .process_group(0)
+            .spawn()
+        {
+            Ok(mut child) => {
+                write_state(&udid, lat, lon);
+                println!("定位已下发。保持窗口不要关闭，按 Ctrl+C 结束（结束后手机回到真实位置）。");
+                let pid = child.id() as i32;
+                loop {
+                    if INTERRUPTED.load(Ordering::SeqCst) {
+                        send_signal("-INT", &[pid]);
+                        break;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            clear_state();
+                            if status.success() {
+                                println!("定位会话已结束，手机已恢复真实位置。");
+                                return 0;
+                            }
+                            eprintln!("go-ios 异常退出: {status}");
+                            return 1;
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(100)),
+                        Err(e) => {
+                            clear_state();
+                            return fail(&format!("等待 go-ios 失败: {e}"));
+                        }
+                    }
+                }
+                let _ = child.wait();
+                clear_state();
+                println!("定位会话已结束，手机已恢复真实位置。");
+                0
+            }
+            Err(e) => fail(&format!("执行 go-ios 失败: {e}")),
+        }
+    }
+}
+
+// MARK: - 状态记录与定位会话管理
+//
+// go-ios 的 setlocation 在 iOS 17+ 上通过 DTX 调用 LocationSimulation：
+// 只有它收到 SIGINT 时才会执行 stopLocationSimulation；如果是被 SIGTERM/SIGKILL 杀掉或进程消失，
+// 手机上的模拟定位不会自动恢复。因此这里用 ~/.locsim/state.txt 记录“当前手机所处的模拟位置”，
+// 以它作为手机状态的真实来源，而不是看本地进程是否还活着。
+
+fn data_dir() -> PathBuf {
+    PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".locsim")
+}
+
+// 下面这些函数都接收数据目录作为参数，生产代码传 data_dir()，测试传临时目录，避免污染真实状态
+fn state_path_in(dir: &Path) -> PathBuf {
+    dir.join("state.txt")
+}
+
+fn write_state_in(dir: &Path, udid: &str, lat: f64, lon: f64) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::write(state_path_in(dir), format!("udid={udid}\nlat={lat}\nlon={lon}\n"));
+}
+
+fn write_state(udid: &str, lat: f64, lon: f64) {
+    write_state_in(&data_dir(), udid, lat, lon);
+}
+
+fn read_state_in(dir: &Path) -> Option<(String, f64, f64)> {
+    let s = fs::read_to_string(state_path_in(dir)).ok()?;
+    let (mut udid, mut lat, mut lon) = (None, None, None);
+    for line in s.lines() {
+        if let Some(v) = line.strip_prefix("udid=") {
+            udid = Some(v.to_string());
+        }
+        if let Some(v) = line.strip_prefix("lat=") {
+            lat = v.parse::<f64>().ok();
+        }
+        if let Some(v) = line.strip_prefix("lon=") {
+            lon = v.parse::<f64>().ok();
+        }
+    }
+    Some((udid?, lat?, lon?))
+}
+
+fn read_state() -> Option<(String, f64, f64)> {
+    read_state_in(&data_dir())
+}
+
+fn clear_state_in(dir: &Path) {
+    let _ = fs::remove_file(state_path_in(dir));
+}
+
+fn clear_state() {
+    clear_state_in(&data_dir());
+}
+
+fn session_exit_path() -> PathBuf {
+    data_dir().join("session.exit")
+}
+
+fn session_exit_path_in(dir: &Path) -> PathBuf {
+    dir.join("session.exit")
+}
+
+/// 生成后台会话的 sh 脚本：运行 go-ios setlocation，结束后把退出码写入 exit_path
+fn detach_script(bin: &Path, udid: &str, lat: f64, lon: f64, exit_path: &Path) -> String {
+    format!(
+        "{} setlocation --udid={} --lat={} --lon={}; echo $? > {}",
+        shell_quote(&bin.to_string_lossy()),
+        udid,
+        lat,
+        lon,
+        shell_quote(&exit_path.to_string_lossy()),
+    )
+}
+
+/// 把字符串包成 sh 单引号字面量，避免路径或参数里的特殊字符被 shell 解释
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 读取后台会话记录下来的 go-ios 退出码（读完即删）
+fn take_session_exit_code_in(dir: &Path) -> Option<i32> {
+    let path = session_exit_path_in(dir);
+    let s = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    s.trim().parse::<i32>().ok()
+}
+
+/// 找出该设备上正在运行的 go-ios setlocation 进程
+fn session_pids(udid: &str) -> Vec<i32> {
+    let marker = format!("--udid={udid}");
+    let mut v = Vec::new();
+    if let Ok(o) = Command::new("ps").args(["-axo", "pid=,command="]).output() {
+        let s = String::from_utf8_lossy(&o.stdout);
+        for line in s.lines() {
+            let mut parts = line.trim_start().split_whitespace();
+            let Some(pid) = parts.next().and_then(|p| p.parse::<i32>().ok()) else {
+                continue;
+            };
+            let exe = parts.next().unwrap_or("");
+            let sub = parts.next().unwrap_or("");
+            // 只匹配 go-ios 本体（排除包了一层的 /bin/sh，它的命令行里也带着这些字）
+            if !(exe.ends_with("/go-ios") || exe == "go-ios") || sub != "setlocation" {
+                continue;
+            }
+            if !line.contains(&marker) {
+                continue;
+            }
+            v.push(pid);
+        }
+    }
+    v
+}
+
+fn send_signal(sig: &str, pids: &[i32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("/bin/kill");
+    cmd.arg(sig);
+    for p in pids {
+        cmd.arg(p.to_string());
+    }
+    let _ = cmd.status();
+}
+
+/// 中断已有会话的结果
+#[derive(Debug, PartialEq)]
+enum InterruptResult {
+    /// 没有正在运行的会话
+    NoSession,
+    /// 会话收到 SIGINT 后以 0 退出：stopLocationSimulation 已执行，手机已恢复真实位置
+    Stopped,
+    /// 进程消失但退出码非 0（启动竞态被 SIGINT 直接杀死 / 被强杀）：手机可能仍停在虚拟位置
+    NotStopped,
+}
+
+/// 给 setlocation 进程发 SIGINT 并等它退出，再用退出码确认是否真的执行了 stopLocationSimulation
+fn interrupt_sessions_in(udid: &str, dir: &Path) -> InterruptResult {
+    let pids = session_pids(udid);
+    if pids.is_empty() {
+        return InterruptResult::NoSession;
+    }
+    send_signal("-INT", &pids);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        if session_pids(udid).is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let mut forced = false;
+    if !session_pids(udid).is_empty() {
+        send_signal("-9", &session_pids(udid));
+        forced = true;
+        thread::sleep(Duration::from_millis(100));
+    }
+    if forced {
+        return InterruptResult::NotStopped;
+    }
+    // 等 sh 包装层把退出码写出来
+    let wait = Instant::now();
+    while wait.elapsed() < Duration::from_secs(1) {
+        if let Some(code) = take_session_exit_code_in(dir) {
+            return if code == 0 { InterruptResult::Stopped } else { InterruptResult::NotStopped };
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    InterruptResult::NotStopped
+}
+
+fn interrupt_sessions(udid: &str) -> InterruptResult {
+    interrupt_sessions_in(udid, &data_dir())
+}
+
+/// 重建会话时每次尝试前等待 go-ios 启动的时间，逐步加长以覆盖机器繁忙时启动较慢的情况
+const FRESH_SESSION_WAITS: [Duration; 3] = [
+    Duration::from_millis(1200),
+    Duration::from_millis(2000),
+    Duration::from_millis(3000),
+];
+
+/// 重新建立一个定位会话，等 go-ios 装好 SIGINT 处理器后再中断它，
+/// 并用子进程退出码确认 stopLocationSimulation 确实执行成功。
+fn stop_via_fresh_session_in(bin: &Path, udid: &str, lat: f64, lon: f64, dir: &Path, waits: &[Duration]) -> bool {
+    for wait in waits {
+        let mut child = match Command::new(bin)
+            .args([
+                "setlocation",
+                &format!("--udid={udid}"),
+                &format!("--lat={lat}"),
+                &format!("--lon={lon}"),
+            ])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        thread::sleep(*wait);
+        // 还没等我们发信号就自己退出了（启动失败），换个等待时间重试
+        if let Ok(Some(_)) = child.try_wait() {
+            continue;
+        }
+        // 等待 go-ios 完成启动再发 SIGINT：只要子进程还没退出，就认为信号处理器已就绪
+        let pid = child.id() as i32;
+        send_signal("-INT", &[pid]);
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if start.elapsed() < Duration::from_secs(4) => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                _ => break None,
+            }
+        };
+        match status {
+            Some(s) if s.success() => return true,
+            Some(_) => continue,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    false
+}
+
+/// 让设备恢复真实位置。
+/// 1. 有会话进程时先发 SIGINT，只有它以 0 退出（确实执行了 stopLocationSimulation）才算成功；
+/// 2. 会话进程不存在或没有正常退出（被强杀、启动竞态、App 被杀）时，
+///    按状态记录里的坐标重新建立一个会话再优雅中断它，触发设备端 stopLocationSimulation；
+/// 3. 全部失败返回 Err，让界面显示失败而不是误报“已恢复”。
+fn restore_location_in(bin: &Path, udid: &str, dir: &Path, waits: &[Duration], tunnel_wait: Duration) -> Result<bool, String> {
+    match interrupt_sessions_in(udid, dir) {
+        InterruptResult::Stopped => {
+            clear_state_in(dir);
+            return Ok(true);
+        }
+        InterruptResult::NotStopped => {}
+        InterruptResult::NoSession => {}
+    }
+    if let Some((su, lat, lon)) = read_state_in(dir) {
+        if su == udid {
+            ensure_tunnel_in(bin, udid, dir, tunnel_wait)?;
+            if stop_via_fresh_session_in(bin, udid, lat, lon, dir, waits) {
+                clear_state_in(dir);
+                return Ok(true);
+            }
+            return Err("设备未能恢复正常定位，请确认手机已解锁、隧道正常后重试".into());
+        }
+    }
+    clear_state_in(dir);
+    Ok(false)
+}
+
+fn restore_location(bin: &Path, udid: &str) -> Result<bool, String> {
+    restore_location_in(bin, udid, &data_dir(), &FRESH_SESSION_WAITS, TUNNEL_WAIT)
+}
+
+fn cmd_clear(args: &[String]) -> i32 {
+    let (udid, _) = match parse_opts(args) {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    let bin = match go_ios_bin() {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    let udid = match pick_udid(&bin, udid) {
+        Ok(u) => u,
+        Err(e) => return fail(&e),
+    };
+    match restore_location(&bin, &udid) {
+        Ok(true) => {
+            println!("已清除虚拟定位，设备 {udid} 恢复真实位置。");
+            0
+        }
+        Ok(false) => {
+            println!("设备 {udid} 当前没有进行中的定位（本就处于真实位置）。");
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+fn cmd_status() -> i32 {
+    let bin = match go_ios_bin() {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    let tunnels = active_tunnels(&bin);
+    if tunnels.is_empty() {
+        println!("隧道未运行");
+    } else {
+        println!("隧道运行中，已建立隧道的设备: {}", tunnels.join(", "));
+    }
+    // 以状态记录为准：只要没有执行过 clear/stop，手机就仍处于模拟位置（即使本地会话进程已经不在了）
+    if let Some((udid, lat, lon)) = read_state() {
+        println!("定位中: {udid} {lat} {lon}");
+    }
+    0
+}
+
+fn cmd_stop() -> i32 {
+    let bin = match go_ios_bin() {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    // 先正常停止所有设备的定位会话，让手机恢复真实位置
+    let mut udids = active_tunnels(&bin);
+    if let Some((u, _, _)) = read_state() {
+        if !udids.contains(&u) {
+            udids.push(u);
+        }
+    }
+    for u in &udids {
+        let _ = restore_location(&bin, u);
+    }
+    // 直接结束隧道进程（go-ios 的 stopagent 在没有 agent 时会一直挂住，不能用）
+    let _ = Command::new("pkill").args(["-f", "go-ios tunnel start"]).status();
+    println!("已停止隧道和定位会话，手机已恢复真实位置。");
+    0
+}
+
+fn fail(msg: &str) -> i32 {
+    eprintln!("错误: {msg}");
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Child;
+    use std::sync::atomic::AtomicUsize;
+
+    // 假 go-ios：模拟真实 go-ios 的启动竞态——启动 ready_ms 毫秒后才安装 SIGINT 处理器，
+    // 之前收到 SIGINT 会被默认处理直接杀死（退出码 130，不执行 stopLocationSimulation）；
+    // 之后收到 SIGINT 才会写 marker 文件并以 0 退出（相当于执行了 stopLocationSimulation）。
+    // 配置从 /tmp/locsim-fake-<udid>.cfg 读取，由每个测试用例各自写入。
+    const FAKE_GO_IOS_C: &str = r#"
+#include <dirent.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static char marker[512];
+static char ready_path[512];
+
+static void on_int(int sig) {
+    (void)sig;
+    FILE *f = fopen(marker, "w");
+    if (f) { fputs("stopped", f); fclose(f); }
+    _exit(0);
+}
+
+int main(int argc, char **argv) {
+    const char *udid = "";
+    for (int i = 1; i < argc; i++) {
+        if (strncmp(argv[i], "--udid=", 7) == 0) udid = argv[i] + 7;
+    }
+    // 只靠命令行取不到 udid 时，从工作目录（locsim 传的 current_dir）里的 fake_udid 读取
+    static char udid_buf[128];
+    if (udid[0] == 0) {
+        char cwd[512];
+        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            char udid_path[700];
+            snprintf(udid_path, sizeof(udid_path), "%s/fake_udid", cwd);
+            FILE *uf = fopen(udid_path, "r");
+            if (uf) {
+                if (fgets(udid_buf, sizeof(udid_buf), uf)) udid_buf[strcspn(udid_buf, "\n")] = 0;
+                fclose(uf);
+                udid = udid_buf;
+            }
+        }
+    }
+    if (argc > 1 && strcmp(argv[1], "tunnel") == 0) {
+        if (argc > 2 && strcmp(argv[2], "ls") == 0) {
+            // 不带 --udid 调用（locsim 的 active_tunnels）时，列出所有测试会话的隧道
+            if (udid[0] != 0) {
+                printf("{\"tunnels\":[{\"udid\":\"%s\"}]}\n", udid);
+            } else {
+                printf("{\"tunnels\":[");
+                DIR *d = opendir("/tmp");
+                int first = 1;
+                if (d) {
+                    struct dirent *e;
+                    while ((e = readdir(d)) != NULL) {
+                        const char *n = e->d_name;
+                        size_t len = strlen(n);
+                        if (len > 5 && strncmp(n, "locsim-fake-", 12) == 0 && strcmp(n + len - 4, ".cfg") == 0) {
+                            char id[256];
+                            size_t l = len - 12 - 4;
+                            if (l >= sizeof(id)) l = sizeof(id) - 1;
+                            memcpy(id, n + 12, l);
+                            id[l] = 0;
+                            printf("%s{\"udid\":\"%s\"}", first ? "" : ",", id);
+                            first = 0;
+                        }
+                    }
+                    closedir(d);
+                }
+                printf("]}\n");
+            }
+            return 0;
+        }
+        // tunnel start：常驻
+        for (;;) pause();
+    }
+    char cfg_path[600];
+    snprintf(cfg_path, sizeof(cfg_path), "/tmp/locsim-fake-%s.cfg", udid);
+    FILE *cfg = fopen(cfg_path, "r");
+    if (!cfg) return 2;
+    int ready_ms = 300, never_ok = 0, fail_first = 0;
+    char launches_path[512] = "";
+    char line[600];
+    while (fgets(line, sizeof(line), cfg)) {
+        if (strncmp(line, "ready_ms=", 9) == 0) ready_ms = atoi(line + 9);
+        else if (strncmp(line, "never_ok=", 9) == 0) never_ok = atoi(line + 9);
+        else if (strncmp(line, "fail_first=", 11) == 0) fail_first = atoi(line + 11);
+        else if (strncmp(line, "marker=", 7) == 0) { strncpy(marker, line + 7, sizeof(marker) - 1); marker[strcspn(marker, "\n")] = 0; }
+        else if (strncmp(line, "ready=", 6) == 0) { strncpy(ready_path, line + 6, sizeof(ready_path) - 1); ready_path[strcspn(ready_path, "\n")] = 0; }
+        else if (strncmp(line, "launches=", 9) == 0) { strncpy(launches_path, line + 9, sizeof(launches_path) - 1); launches_path[strcspn(launches_path, "\n")] = 0; }
+    }
+    fclose(cfg);
+    if (argc > 1 && strcmp(argv[1], "setlocation") != 0) return 3;
+    // 记录启动次数，用于模拟前 fail_first 次启动失败
+    int n = 0;
+    if (launches_path[0]) {
+        FILE *lf = fopen(launches_path, "r");
+        if (lf) { if (fscanf(lf, "%d", &n) != 1) n = 0; fclose(lf); }
+        n++;
+        lf = fopen(launches_path, "w");
+        if (lf) { fprintf(lf, "%d", n); fclose(lf); }
+    }
+    if (n <= fail_first) return 3;
+    usleep(ready_ms * 1000);
+    if (!never_ok) {
+        signal(SIGINT, on_int);
+        // 装好信号处理器后写 ready 文件，测试据此同步，避免机器繁忙时自身的时序抖动
+        if (ready_path[0]) {
+            FILE *rf = fopen(ready_path, "w");
+            if (rf) { fputs("ready", rf); fclose(rf); }
+        }
+    }
+    for (;;) pause();
+}
+"#;
+
+    struct FakeEnv {
+        udid: String,
+        tmp: PathBuf,
+        bin: PathBuf,
+        data: PathBuf,
+        marker: PathBuf,
+        ready: PathBuf,
+        launches: PathBuf,
+        cfg: PathBuf,
+    }
+
+    impl Drop for FakeEnv {
+        fn drop(&mut self) {
+            for pid in session_pids(&self.udid) {
+                send_signal("-9", &[pid]);
+            }
+            // 结束测试中拉起的假隧道进程（udid 以 TEST- 开头，不会误伤真实 go-ios 隧道）
+            // 用带 "locsim-" 前缀的完整命令行匹配，避免误杀同一测试进程里其他并行用例的假隧道
+            let _ = Command::new("pkill")
+                .args(["-f", &format!("locsim-.*tunnel start --userspace --udid={}", self.udid)])
+                .status();
+            let _ = fs::remove_file(&self.cfg);
+            let _ = fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    fn fake_env(name: &str, ready_ms: u32, never_ok: bool, fail_first: u32) -> FakeEnv {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let udid = format!("TEST-{}-{}-{}", std::process::id(), n, name);
+        let tmp = PathBuf::from(format!("/tmp/locsim-t-{udid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let src = tmp.join("fake.c");
+        fs::write(&src, FAKE_GO_IOS_C).unwrap();
+        let bin = tmp.join("go-ios");
+        let st = Command::new("cc")
+            .arg("-O0")
+            .arg("-o")
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("测试需要 cc 来编译假的 go-ios");
+        assert!(st.success(), "编译假 go-ios 失败");
+        let marker = tmp.join("stopped");
+        let ready = tmp.join("ready");
+        let launches = tmp.join("launches");
+        fs::write(data.join("fake_udid"), &udid).unwrap();
+        let cfg = PathBuf::from(format!("/tmp/locsim-fake-{udid}.cfg"));
+        fs::write(
+            &cfg,
+            format!(
+                "ready_ms={ready_ms}\nnever_ok={}\nfail_first={fail_first}\nmarker={}\nready={}\nlaunches={}\n",
+                never_ok as u32,
+                marker.display(),
+                ready.display(),
+                launches.display()
+            ),
+        )
+        .unwrap();
+        FakeEnv { udid, tmp, bin, data, marker, ready, launches, cfg }
+    }
+
+    /// 按生产代码的方式（detach_script + /bin/sh -c）启动一个后台会话
+    fn spawn_detached(env: &FakeEnv) -> Child {
+        let exit_path = session_exit_path_in(&env.data);
+        let _ = fs::remove_file(&exit_path);
+        let script = detach_script(&env.bin, &env.udid, 34.37, 108.86, &exit_path);
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .current_dir(&env.data)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    /// 等假 go-ios 进程出现在进程表里（只表示进程已启动，不表示已装好信号处理器）
+    fn wait_session(env: &FakeEnv) -> Vec<i32> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            let pids = session_pids(&env.udid);
+            if !pids.is_empty() {
+                // 再确认一次进程名确实是 go-ios 且已稳定存在
+                thread::sleep(Duration::from_millis(20));
+                let again = session_pids(&env.udid);
+                if !again.is_empty() {
+                    return again;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("假 go-ios 没有启动");
+    }
+
+    /// 等假 go-ios 装好 SIGINT 处理器（写入 ready 文件）
+    fn wait_ready(env: &FakeEnv) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if env.ready.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("假 go-ios 没有就绪");
+    }
+
+    fn wait_gone(env: &FakeEnv) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) && !session_pids(&env.udid).is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn shell_quote_preserves_every_special_char() {
+        for s in [
+            "/Applications/LocSim.app/Contents/Resources/go-ios",
+            "a b",
+            "it's",
+            "x'\\''y",
+            "$HOME `id` \"q\" ; rm -rf / *",
+        ] {
+            let out = Command::new("/bin/sh")
+                .args(["-c", &format!("printf %s {}", shell_quote(s))])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), s);
+        }
+    }
+
+    #[test]
+    fn session_pids_matches_only_go_ios_not_the_sh_wrapper() {
+        let env = fake_env("pids", 100, false, 0);
+        let _child = spawn_detached(&env);
+        let pids = wait_session(&env);
+        assert_eq!(pids.len(), 1, "应只匹配 go-ios 本体，不匹配包了一层的 /bin/sh: {pids:?}");
+    }
+
+    #[test]
+    fn graceful_sigint_reports_stopped() {
+        let env = fake_env("graceful", 50, false, 0);
+        let _child = spawn_detached(&env);
+        wait_session(&env);
+        wait_ready(&env);
+        assert_eq!(interrupt_sessions_in(&env.udid, &env.data), InterruptResult::Stopped);
+        assert!(env.marker.exists(), "go-ios 应已执行 stopLocationSimulation");
+    }
+
+    // 复现原 Bug：set 之后立刻 clear，SIGINT 在 go-ios 装好信号处理器之前到达，
+    // go-ios 以非 0 退出码直接死亡、没有执行 stopLocationSimulation，手机仍停在虚拟位置。
+    // 修复后 clear 不能误报成功，必须重建会话并优雅中断，确保 stopLocationSimulation 真正执行。
+    #[test]
+    fn sigint_before_go_ios_ready_is_not_reported_as_restored() {
+        let env = fake_env("race", 1500, false, 0);
+        write_state_in(&env.data, &env.udid, 34.37, 108.86);
+        let _child = spawn_detached(&env);
+        wait_session(&env); // 远早于 go-ios 就绪（1500ms）
+        // 先单独验证 interrupt_sessions 不会把“进程没了”当成功
+        let first = interrupt_sessions_in(&env.udid, &env.data);
+        assert_eq!(first, InterruptResult::NotStopped);
+        assert!(!env.marker.exists(), "竞态下 go-ios 来不及执行停止");
+        // 再验证完整的 restore_location 会走重建会话的兜底并真正恢复
+        let r = restore_location_in(&env.bin, &env.udid, &env.data, &[Duration::from_millis(2500)], Duration::from_secs(2));
+        assert_eq!(r, Ok(true));
+        assert!(env.marker.exists(), "兜底会话应真正执行 stopLocationSimulation");
+        assert!(read_state_in(&env.data).is_none(), "成功后应清除状态记录");
+    }
+
+    #[test]
+    fn end_to_end_clear_right_after_detach_recovers() {
+        let env = fake_env("e2e", 1500, false, 0);
+        write_state_in(&env.data, &env.udid, 34.37, 108.86);
+        let _child = spawn_detached(&env);
+        wait_session(&env);
+        // 直接调用生产入口 restore_location_in：内部先 SIGINT（竞态失败），再重建会话兜底
+        let r = restore_location_in(&env.bin, &env.udid, &env.data, &[Duration::from_millis(2500)], Duration::from_secs(2));
+        assert_eq!(r, Ok(true));
+        assert!(env.marker.exists());
+        assert!(read_state_in(&env.data).is_none());
+    }
+
+    #[test]
+    fn hard_killed_session_triggers_fallback_and_recovers() {
+        let env = fake_env("killed", 50, false, 0);
+        write_state_in(&env.data, &env.udid, 34.37, 108.86);
+        let _child = spawn_detached(&env);
+        let pids = wait_session(&env);
+        wait_ready(&env);
+        send_signal("-9", &pids);
+        wait_gone(&env);
+        let r = restore_location_in(&env.bin, &env.udid, &env.data, &[Duration::from_millis(800)], Duration::from_secs(2));
+        assert_eq!(r, Ok(true));
+        assert!(env.marker.exists(), "被强杀的会话没执行停止，兜底会话应真正执行");
+        assert!(read_state_in(&env.data).is_none());
+    }
+
+    #[test]
+    fn no_session_with_state_uses_fallback() {
+        let env = fake_env("nosession", 50, false, 0);
+        write_state_in(&env.data, &env.udid, 34.37, 108.86);
+        let r = restore_location_in(&env.bin, &env.udid, &env.data, &[Duration::from_millis(800)], Duration::from_secs(2));
+        assert_eq!(r, Ok(true));
+        assert!(env.marker.exists());
+        assert!(read_state_in(&env.data).is_none());
+    }
+
+    #[test]
+    fn no_session_and_no_state_means_not_located() {
+        let env = fake_env("none", 50, false, 0);
+        let r = restore_location_in(&env.bin, &env.udid, &env.data, &[Duration::from_millis(100)], Duration::from_secs(2));
+        assert_eq!(r, Ok(false));
+    }
+
+    #[test]
+    fn fallback_failure_returns_error_and_keeps_state() {
+        // go-ios 永远装不上信号处理器：每次 SIGINT 都以非 0 退出，无法执行停止
+        let env = fake_env("fail", 50, true, 0);
+        write_state_in(&env.data, &env.udid, 34.37, 108.86);
+        let r = restore_location_in(&env.bin, &env.udid, &env.data, &[Duration::from_millis(150), Duration::from_millis(150)], Duration::from_secs(2));
+        assert!(r.is_err(), "全部失败时应报错而不是误报已恢复: {r:?}");
+        assert!(!env.marker.exists());
+        assert!(read_state_in(&env.data).is_some(), "失败时不能清除状态记录");
+    }
+
+    #[test]
+    fn fresh_session_retries_after_early_exit() {
+        let env = fake_env("retry", 50, false, 1);
+        let ok = stop_via_fresh_session_in(
+            &env.bin,
+            &env.udid,
+            34.37,
+            108.86,
+            &env.data,
+            &[Duration::from_millis(800), Duration::from_millis(800)],
+        );
+        assert!(ok, "第一次启动失败后应重试并成功");
+        assert!(env.marker.exists());
+        assert_eq!(fs::read_to_string(&env.launches).unwrap().trim(), "2");
+    }
+}
