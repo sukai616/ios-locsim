@@ -32,14 +32,23 @@ cp -R macos/LocSim.app /Applications/LocSim.app
 
 ```bash
 locsim devices                           # 列出已连接的设备
-locsim set 34.3706 108.8596              # 前台设置并保持会话，Ctrl+C 结束
-locsim set 34.3706 108.8596 --detach     # 后台保持会话，命令立即返回
+locsim set 34.367014 108.858294          # 前台设置并保持会话，Ctrl+C 结束
+locsim set 34.367014 108.858294 --detach # 后台保持会话，命令立即返回
+locsim set 34.368545 108.853675 --wgs84  # 按设备坐标（WGS-84）直接下发，不做换算
 locsim clear                             # 清除虚拟定位，恢复真实位置
 locsim status                            # 查看隧道和当前定位状态
 locsim stop                              # 停止隧道和定位会话
 ```
 
-选项：`--udid <UDID>` 指定设备（只连一台时可省略）。环境变量 `GO_IOS_BIN` 可指定 go-ios 路径。
+选项：`--udid <UDID>` 指定设备（只连一台时可省略）；`--wgs84` 不做坐标换算。环境变量 `GO_IOS_BIN` 可指定 go-ios 路径。
+
+### 坐标说明（中国大陆）
+
+苹果地图、高德地图在中国大陆使用 **GCJ-02** 坐标，iPhone 的定位服务使用 **WGS-84**，两者相差约 300～600 米。
+
+- `locsim set` 和 App 的输入默认按**地图坐标**理解：中国大陆范围内自动换算成 WGS-84 再下发，中国大陆以外原样下发。
+- `locsim status` 输出的「定位中: <udid> <纬度> <经度>」同样是地图坐标（由状态文件里的设备坐标换算而来）。
+- 已经拿到 WGS-84 坐标（例如 GPS 原始数据）时，用 `--wgs84` 跳过换算。
 
 ## 测试
 
@@ -54,7 +63,7 @@ cargo test --release
 ## 已知限制
 
 - 只有 go-ios 收到 SIGINT 并正常执行 `stopLocationSimulation` 才会恢复真实位置；进程被强杀不会自动恢复，需要再执行一次 `locsim clear`。
-- 状态记录在 `~/.locsim/state.txt`，App 数据在 `~/Library/Application Support/LocSim/`。
+- 状态记录在 `~/.locsim/state.txt`（保存的是设备坐标 WGS-84），App 数据在 `~/Library/Application Support/LocSim/`（保存地图坐标 GCJ-02）。
 
 ## 许可
 

@@ -50,17 +50,24 @@ fn print_help() {
   locsim devices                     列出已连接的设备
   locsim set <纬度> <经度> [选项]    设置虚拟定位并保持会话（Ctrl+C 结束）
   locsim clear [选项]                清除虚拟定位，恢复真实位置
-  locsim status                      查看隧道状态
+  locsim status                      查看隧道状态和当前定位
   locsim stop                        停止隧道进程
 
 选项:
   --udid <UDID>   指定设备（只连了一台时可省略）
   --detach        下发后在后台保持会话，命令立即返回
+  --wgs84         坐标按设备坐标（WGS-84）直接下发，不做 GCJ-02 换算
   -h, --help      显示帮助
 
+坐标说明:
+  set 的经纬度默认按地图坐标理解：中国大陆为 GCJ-02（高德、苹果地图中国区），
+  下发前自动换算成设备使用的 WGS-84；中国大陆以外不做换算。
+  status 输出的「定位中: <udid> <纬度> <经度>」同样是地图坐标。
+
 示例:
-  locsim set 34.3706 108.8596
-  locsim set 34.3706 108.8596 --udid 00008020-001608260198003A
+  locsim set 34.367014 108.858294
+  locsim set 34.367014 108.858294 --udid 00008020-001608260198003A
+  locsim set 34.368544 108.853674 --wgs84
   locsim clear
 
 环境变量:
@@ -93,23 +100,113 @@ fn is_dash_arg(s: &str) -> bool {
     s.starts_with("--")
 }
 
-/// 解析 --udid 和 --detach，返回 (udid, detach)
-fn parse_opts(args: &[String]) -> Result<(Option<String>, bool), String> {
-    let mut udid = None;
-    let mut detach = false;
+/// 命令行选项
+#[derive(Debug, PartialEq)]
+struct Opts {
+    udid: Option<String>,
+    detach: bool,
+    /// 输入坐标已经是设备坐标（WGS-84），不做 GCJ-02 换算
+    wgs84: bool,
+}
+
+/// 解析 --udid、--detach、--wgs84
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { udid: None, detach: false, wgs84: false };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--udid" => {
                 i += 1;
-                udid = Some(args.get(i).ok_or("--udid 需要一个参数")?.clone());
+                o.udid = Some(args.get(i).ok_or("--udid 需要一个参数")?.clone());
             }
-            "--detach" => detach = true,
+            "--detach" => o.detach = true,
+            "--wgs84" => o.wgs84 = true,
             other => return Err(format!("未知选项: {other}")),
         }
         i += 1;
     }
-    Ok((udid, detach))
+    Ok(o)
+}
+
+// MARK: - 坐标转换（GCJ-02 / WGS-84）
+//
+// 苹果地图、高德地图在中国大陆使用 GCJ-02 坐标，而 iPhone 的定位服务（go-ios 下发的坐标）
+// 使用 WGS-84。两者在大陆相差约 300~600 米，所以命令行默认把输入当作地图坐标（GCJ-02），
+// 下发前换算成 WGS-84；中国大陆以外不做偏移。算法与 App 的 CoordinateTransform.swift 一致。
+
+const GCJ_A: f64 = 6378245.0;
+const GCJ_EE: f64 = 0.00669342162296594323;
+
+/// 是否在中国大陆范围之外（范围外不做偏移）
+fn out_of_china(lat: f64, lon: f64) -> bool {
+    lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271
+}
+
+fn transform_lat(x: f64, y: f64) -> f64 {
+    let mut r = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();
+    r += (20.0 * (6.0 * x * std::f64::consts::PI).sin() + 20.0 * (2.0 * x * std::f64::consts::PI).sin()) * 2.0 / 3.0;
+    r += (20.0 * (y * std::f64::consts::PI).sin() + 40.0 * (y / 3.0 * std::f64::consts::PI).sin()) * 2.0 / 3.0;
+    r += (160.0 * (y / 12.0 * std::f64::consts::PI).sin() + 320.0 * (y * std::f64::consts::PI / 30.0).sin()) * 2.0 / 3.0;
+    r
+}
+
+fn transform_lon(x: f64, y: f64) -> f64 {
+    let mut r = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * x.abs().sqrt();
+    r += (20.0 * (6.0 * x * std::f64::consts::PI).sin() + 20.0 * (2.0 * x * std::f64::consts::PI).sin()) * 2.0 / 3.0;
+    r += (20.0 * (x * std::f64::consts::PI).sin() + 40.0 * (x / 3.0 * std::f64::consts::PI).sin()) * 2.0 / 3.0;
+    r += (150.0 * (x / 12.0 * std::f64::consts::PI).sin() + 300.0 * (x / 30.0 * std::f64::consts::PI).sin()) * 2.0 / 3.0;
+    r
+}
+
+/// WGS-84 → GCJ-02（设备坐标 → 大陆地图坐标）
+fn wgs84_to_gcj02(lat: f64, lon: f64) -> (f64, f64) {
+    if out_of_china(lat, lon) {
+        return (lat, lon);
+    }
+    let mut dlat = transform_lat(lon - 105.0, lat - 35.0);
+    let mut dlon = transform_lon(lon - 105.0, lat - 35.0);
+    let rad_lat = lat / 180.0 * std::f64::consts::PI;
+    let mut magic = rad_lat.sin();
+    magic = 1.0 - GCJ_EE * magic * magic;
+    let sqrt_magic = magic.sqrt();
+    dlat = (dlat * 180.0) / ((GCJ_A * (1.0 - GCJ_EE)) / (magic * sqrt_magic) * std::f64::consts::PI);
+    dlon = (dlon * 180.0) / (GCJ_A / sqrt_magic * rad_lat.cos() * std::f64::consts::PI);
+    (lat + dlat, lon + dlon)
+}
+
+/// GCJ-02 → WGS-84（大陆地图坐标 → 设备坐标）
+/// 没有精确的解析逆变换，用迭代法逼近：反复用正向变换修正差值，直到误差小于 1e-12 度（约 0.1 毫米）
+fn gcj02_to_wgs84(lat: f64, lon: f64) -> (f64, f64) {
+    if out_of_china(lat, lon) {
+        return (lat, lon);
+    }
+    let (mut wlat, mut wlon) = (lat, lon);
+    for _ in 0..30 {
+        let (glat, glon) = wgs84_to_gcj02(wlat, wlon);
+        let dlat = glat - lat;
+        let dlon = glon - lon;
+        wlat -= dlat;
+        wlon -= dlon;
+        if dlat.abs() < 1e-12 && dlon.abs() < 1e-12 {
+            break;
+        }
+    }
+    (wlat, wlon)
+}
+
+/// 保留 6 位小数（约 0.1 米），避免下发和显示时出现一长串浮点尾数
+fn round6(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// 把用户输入的坐标换算成下发给设备的坐标（WGS-84）。
+/// 默认输入是地图坐标（大陆为 GCJ-02）；wgs84 为 true 或在中国大陆以外时原样返回。
+fn device_coords(lat: f64, lon: f64, wgs84: bool) -> (f64, f64) {
+    if wgs84 {
+        return (lat, lon);
+    }
+    let (a, b) = gcj02_to_wgs84(lat, lon);
+    (round6(a), round6(b))
 }
 
 fn run_quiet(bin: &Path, args: &[&str]) -> Result<String, String> {
@@ -278,7 +375,7 @@ fn cmd_set(args: &[String]) -> i32 {
         i += 1;
     }
     if pos.len() != 2 {
-        eprintln!("用法: locsim set <纬度> <经度> [--udid <UDID>] [--detach]");
+        eprintln!("用法: locsim set <纬度> <经度> [--udid <UDID>] [--detach] [--wgs84]");
         return 2;
     }
     let (lat, lon) = match (pos[0].parse::<f64>(), pos[1].parse::<f64>()) {
@@ -288,7 +385,7 @@ fn cmd_set(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let (udid, detach) = match parse_opts(&opt_args) {
+    let opts = match parse_opts(&opt_args) {
         Ok(v) => v,
         Err(e) => return fail(&e),
     };
@@ -296,15 +393,17 @@ fn cmd_set(args: &[String]) -> i32 {
         Ok(b) => b,
         Err(e) => return fail(&e),
     };
-    let udid = match pick_udid(&bin, udid) {
+    let udid = match pick_udid(&bin, opts.udid) {
         Ok(u) => u,
         Err(e) => return fail(&e),
     };
     if let Err(e) = ensure_tunnel(&bin, &udid) {
         return fail(&e);
     }
-    let lat_arg = format!("--lat={lat}");
-    let lon_arg = format!("--lon={lon}");
+    // 输入的默认是地图坐标（大陆为 GCJ-02），换算成设备使用的 WGS-84；--wgs84 时直接使用
+    let (dlat, dlon) = device_coords(lat, lon, opts.wgs84);
+    let lat_arg = format!("--lat={dlat}");
+    let lon_arg = format!("--lon={dlon}");
     let udid_arg = format!("--udid={udid}");
     let data_dir = data_dir();
     if let Err(e) = fs::create_dir_all(&data_dir) {
@@ -313,11 +412,15 @@ fn cmd_set(args: &[String]) -> i32 {
     let mut cmd = Command::new(&bin);
     cmd.args(["setlocation", &udid_arg, &lat_arg, &lon_arg])
         .current_dir(&data_dir);
-    println!("正在把设备 {udid} 定位到纬度 {lat}、经度 {lon} …");
+    if opts.wgs84 || out_of_china(lat, lon) {
+        println!("正在把设备 {udid} 定位到纬度 {lat}、经度 {lon}（WGS-84）…");
+    } else {
+        println!("正在把设备 {udid} 定位到纬度 {lat}、经度 {lon}（GCJ-02 → 设备坐标 {dlat}, {dlon}）…");
+    }
     // 先让该设备上已有的会话正常停止（go-ios 收到 SIGINT 会执行 stopLocationSimulation），避免多个会话叠加
     interrupt_sessions(&udid);
 
-    if detach {
+    if opts.detach {
         // 后台保持会话：把 setlocation 的输出写到日志，父进程立刻退出。
         // 用 sh 包一层记录 go-ios 的退出码：go-ios 只有收到 SIGINT 并正常执行完
         // stopLocationSimulation 才会以 0 退出；如果 SIGINT 在它装好信号处理器之前到达
@@ -331,7 +434,7 @@ fn cmd_set(args: &[String]) -> i32 {
         let log2 = log.try_clone().unwrap();
         let exit_path = session_exit_path();
         let _ = fs::remove_file(&exit_path);
-        let script = detach_script(&bin, &udid, lat, lon, &exit_path);
+        let script = detach_script(&bin, &udid, dlat, dlon, &exit_path);
         match Command::new("/bin/sh")
             .args(["-c", &script])
             .current_dir(&data_dir)
@@ -342,7 +445,8 @@ fn cmd_set(args: &[String]) -> i32 {
             .spawn()
         {
             Ok(child) => {
-                write_state(&udid, lat, lon);
+                // 状态文件记录设备实际坐标（WGS-84），恢复真实位置时重建会话要用它
+                write_state(&udid, dlat, dlon);
                 println!("已转入后台保持定位（PID {}），日志 {}。用 `locsim clear` 恢复真实位置。", child.id(), log_path.display());
                 0
             }
@@ -363,7 +467,7 @@ fn cmd_set(args: &[String]) -> i32 {
             .spawn()
         {
             Ok(mut child) => {
-                write_state(&udid, lat, lon);
+                write_state(&udid, dlat, dlon);
                 println!("定位已下发。保持窗口不要关闭，按 Ctrl+C 结束（结束后手机回到真实位置）。");
                 let pid = child.id() as i32;
                 loop {
@@ -662,7 +766,7 @@ fn restore_location(bin: &Path, udid: &str) -> Result<bool, String> {
 }
 
 fn cmd_clear(args: &[String]) -> i32 {
-    let (udid, _) = match parse_opts(args) {
+    let opts = match parse_opts(args) {
         Ok(v) => v,
         Err(e) => return fail(&e),
     };
@@ -670,7 +774,7 @@ fn cmd_clear(args: &[String]) -> i32 {
         Ok(b) => b,
         Err(e) => return fail(&e),
     };
-    let udid = match pick_udid(&bin, udid) {
+    let udid = match pick_udid(&bin, opts.udid) {
         Ok(u) => u,
         Err(e) => return fail(&e),
     };
@@ -698,9 +802,11 @@ fn cmd_status() -> i32 {
     } else {
         println!("隧道运行中，已建立隧道的设备: {}", tunnels.join(", "));
     }
-    // 以状态记录为准：只要没有执行过 clear/stop，手机就仍处于模拟位置（即使本地会话进程已经不在了）
+    // 以状态记录为准：只要没有执行过 clear/stop，手机就仍处于模拟位置（即使本地会话进程已经不在了）。
+    // 状态文件里是设备坐标（WGS-84），输出时换算成地图坐标（GCJ-02），与 set 的输入保持一致。
     if let Some((udid, lat, lon)) = read_state() {
-        println!("定位中: {udid} {lat} {lon}");
+        let (glat, glon) = wgs84_to_gcj02(lat, lon);
+        println!("定位中: {udid} {} {}", round6(glat), round6(glon));
     }
     0
 }
@@ -1095,5 +1201,71 @@ int main(int argc, char **argv) {
         assert!(ok, "第一次启动失败后应重试并成功");
         assert!(env.marker.exists());
         assert_eq!(fs::read_to_string(&env.launches).unwrap().trim(), "2");
+    }
+
+    #[test]
+    fn gcj02_wgs84_known_vectors() {
+        let (glat, glon) = wgs84_to_gcj02(39.915, 116.404);
+        assert!((glat - 39.91640428150164).abs() < 1e-9);
+        assert!((glon - 116.41024449916938).abs() < 1e-9);
+        let (wlat, wlon) = gcj02_to_wgs84(39.915, 116.404);
+        assert!((wlat - 39.913596235609404).abs() < 1e-9);
+        assert!((wlon - 116.39775575457485).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gcj02_out_of_china_is_unchanged() {
+        for (lat, lon) in [(40.7128, -74.0060), (51.5074, -0.1278), (35.6762, 139.6503), (-33.8688, 151.2093)] {
+            assert_eq!(gcj02_to_wgs84(lat, lon), (lat, lon));
+            assert_eq!(wgs84_to_gcj02(lat, lon), (lat, lon));
+        }
+    }
+
+    #[test]
+    fn gcj02_roundtrip_error_is_tiny() {
+        let mut max_err = 0.0_f64;
+        let mut lat_i = 18;
+        while lat_i <= 53 {
+            let mut lon_i = 74;
+            while lon_i <= 134 {
+                let lat = lat_i as f64 + 0.37;
+                let lon = lon_i as f64 + 0.61;
+                let (glat, glon) = wgs84_to_gcj02(lat, lon);
+                let (blat, blon) = gcj02_to_wgs84(glat, glon);
+                max_err = max_err.max((blat - lat).abs()).max((blon - lon).abs());
+                let (wlat, wlon) = gcj02_to_wgs84(lat, lon);
+                let (alat, alon) = wgs84_to_gcj02(wlat, wlon);
+                max_err = max_err.max((alat - lat).abs()).max((alon - lon).abs());
+                lon_i += 7;
+            }
+            lat_i += 5;
+        }
+        assert!(max_err < 1e-9, "往返误差过大: {max_err}");
+    }
+
+    #[test]
+    fn device_coords_converts_by_default_and_honors_wgs84_flag() {
+        // 用户地图选点 34.367014, 108.858294（GCJ-02）→ 设备坐标约 34.368545, 108.853675
+        let (lat, lon) = device_coords(34.367014, 108.858294, false);
+        assert_eq!((lat, lon), (34.368545, 108.853675));
+        // --wgs84：原样下发
+        assert_eq!(device_coords(34.367014, 108.858294, true), (34.367014, 108.858294));
+        // 大陆以外：不换算
+        assert_eq!(device_coords(40.7128, -74.0060, false), (40.7128, -74.0060));
+        // 换算后再转回地图坐标（status 的输出）应与原始选点一致
+        let (glat, glon) = wgs84_to_gcj02(lat, lon);
+        assert_eq!((round6(glat), round6(glon)), (34.367014, 108.858294));
+    }
+
+    #[test]
+    fn parse_opts_accepts_wgs84_and_rejects_unknown() {
+        let o = parse_opts(&[
+            "--udid".into(), "ABC".into(), "--detach".into(), "--wgs84".into(),
+        ])
+        .unwrap();
+        assert_eq!(o, Opts { udid: Some("ABC".into()), detach: true, wgs84: true });
+        let o = parse_opts(&[]).unwrap();
+        assert_eq!(o, Opts { udid: None, detach: false, wgs84: false });
+        assert!(parse_opts(&["--bogus".into()]).is_err());
     }
 }

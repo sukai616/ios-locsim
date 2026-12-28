@@ -244,7 +244,7 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     } else {
-                        Text("大陆地图坐标为 GCJ-02，下发时自动换算为设备坐标 WGS-84")
+                        Text("大陆地图坐标为 GCJ-02，locsim 下发时自动换算为设备坐标 WGS-84")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -319,7 +319,7 @@ struct ContentView: View {
             Text(String(format: "地图选点坐标：%.6f, %.6f", model.pin.latitude, model.pin.longitude))
                 .font(.caption)
                 .foregroundColor(.secondary)
-            Text("保存的是地图坐标（GCJ-02），下发时会自动换算为设备坐标")
+            Text("保存的是地图坐标（GCJ-02），locsim 下发时会自动换算为设备坐标")
                 .font(.caption2)
                 .foregroundColor(.secondary)
             TextField("地点名称", text: $newFavoriteName)
