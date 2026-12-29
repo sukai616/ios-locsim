@@ -61,14 +61,14 @@ struct ContentView: View {
                         .padding(.bottom, 8)
                 } else {
                     Button {
-                        model.refresh()
+                        model.refreshDevices()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .help("刷新手机连接和定位状态")
+                    .help("手动刷新手机列表和定位状态（平时不自动定时刷新）")
                     .padding(.trailing, 14)
                     .padding(.bottom, 8)
                 }
@@ -143,7 +143,7 @@ struct ContentView: View {
         let selected = device.udid == model.selectedUDID
         let simulating = model.session?.udid == device.udid
         return Button {
-            model.selectedUDID = device.udid
+            model.selectDevice(udid: device.udid)
         } label: {
             HStack(spacing: 10) {
                 Circle()
@@ -270,7 +270,7 @@ struct ContentView: View {
 
             HStack(spacing: 8) {
                 Circle()
-                    .fill(selectedIsSimulating ? Color.green : Color.secondary.opacity(0.5))
+                    .fill(statusDotColor)
                     .frame(width: 8, height: 8)
                 Text(statusText)
                     .font(.callout)
@@ -295,8 +295,16 @@ struct ContentView: View {
         return s.udid == sel
     }
 
-    /// 状态栏文案：以当前选中的手机为主；别的手机在模拟定位时也会提示
+    private var statusDotColor: Color {
+        if model.tunnelTargetUDID != nil { return Color.orange }
+        return selectedIsSimulating ? Color.green : Color.secondary.opacity(0.5)
+    }
+
+    /// 状态栏文案：以当前选中的手机为主，正在切隧道时立即显示切换中
     private var statusText: String {
+        if let target = model.tunnelTargetUDID {
+            return "正在切换隧道到 \(model.deviceName(target))…"
+        }
         if let s = model.session {
             let name = model.deviceName(s.udid)
             if s.udid == model.selectedUDID {
@@ -305,7 +313,10 @@ struct ContentView: View {
             return String(format: "当前手机未定位（真实位置）；%@ 正在定位中 → %.4f, %.4f", name, s.lat, s.lon)
         }
         if model.tunnelUp {
-            return "未定位（手机处于真实位置），隧道已就绪"
+            return "未定位（手机处于真实位置），\(model.selectedDevice?.name ?? "当前手机")隧道已就绪"
+        }
+        if let sel = model.selectedDevice {
+            return "隧道未就绪（\(sel.name)），点击「定位到此」会自动重试连接"
         }
         return "未定位（手机处于真实位置）"
     }

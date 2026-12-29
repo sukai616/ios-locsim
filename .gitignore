@@ -3,3 +3,7 @@
 
 # 构建产物（LocSim.app 由 macos/build.sh 生成）
 macos/LocSim.app
+
+# 例外：App 的 Info.plist 是源码的一部分（防止被全局 *.plist 规则忽略）
+!*.plist
+

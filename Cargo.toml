@@ -1,6 +1,6 @@
 [package]
 name = "locsim"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "iOS 虚拟定位命令行工具（go-ios 的 Rust 外壳）"
 license = "MIT"
